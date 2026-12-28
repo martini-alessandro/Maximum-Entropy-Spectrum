@@ -509,45 +509,61 @@ class MESA(object):
 		
 		.. math::
 		
-			C(\\tau) = E_t[(x_t - \mu)(x_{t+\\tau} -\mu)]
+			C(\\tau) = E_t[(x_t - \\mu)(x_{t+\\tau} -\\mu)]
 		
-		where :math:`\mu` is the mean value of the timeseries.
+		where :math:`\\mu` is the mean value of the timeseries.
 		It amounts to the inverse Fourier transform of the PSD.
 
-		If option ``scipy_convention`` is set, we center the autocorrelation, following :func:`~scipy:scipy.signal.correlate` conventions.
-
-		.. math::
-
-			C(\\tau) = E_t[(x_t - \mu)(x_{t-\\tau+T} -\mu)]
-
-		where :math:`T` is the segment length
-
+		The inverse transform of a PSD sampled at L frequencies is periodic with period L: it returns
+		:math:`C(\\tau)` plus its copies shifted by multiples of L. The PSD of the model is therefore evaluated
+		on a grid longer than the data, which is doubled until the result no longer changes.
+		
+		By default, the lags 0, ..., N-1 are returned, where N is the number of data points used by :func:`solve`.
+		If option ``scipy_convention`` is set, the N lags -N//2, ..., N-N//2-1 are returned, with the zero lag
+		at index N//2, as in :func:`~scipy:scipy.signal.correlate` with ``mode = 'same'``.
 		
 		Parameters 
 		----------
 		dt: float				   
-			Sampling interval
+			Sampling interval. The result does not depend on it; it is kept for backward compatibility
 			
 		normalize: bool		
 			Whether the autocovariance should be normalized s.t. :math:`C(\\tau = 0) = 1`
+		
+		scipy_convention: bool
+			Whether to center the autocovariance around the zero lag
 
 		Returns
 		-------
 		autocorr: :class:`~numpy:numpy.ndarray`
 			Autocorrelation of the model
 		"""
-		f, spec = self.spectrum(dt)
-		spec = spec[:int(self.N/2)]
-		f = f[:int(self.N/2)]
-		autocorr = np.fft.irfft(spec) #or there is a +1 in there...
-		#autocov -= np.square(self.mu)
-		#print(self.mu)
+		if self.a_k is None:
+			raise RuntimeError("Model is not initialized: unable to compute the autocorrelation. Call MESA.solve() or load a model from file to initialize the model")
+		
+		rtol, L_max = 1e-10, max(2**25, 16*self.N)
+		L = 2**int(np.ceil(np.log2(4*max(self.N, len(self.a_k)))))
+		autocorr = self._periodic_autocovariance(L)
+		while True:
+			L *= 2
+			previous, autocorr = autocorr, self._periodic_autocovariance(L)
+			if np.max(np.abs(autocorr - previous)) <= rtol*autocorr[0]: break
+			if 2*L > L_max:
+				warnings.warn("The autocorrelation did not converge on a grid of {} points: the model has a very long correlation time".format(L), RuntimeWarning)
+				break
+
 		if normalize:
-			#autocorr /= np.max(autocorr)
-			autocorr /= autocorr[0]
+			autocorr = autocorr / autocorr[0]
 		if scipy_convention:
-			autocorr = np.concatenate([autocorr[len(autocorr)//2+1:], autocorr[:len(autocorr)//2]])
+			half = self.N//2
+			autocorr = np.concatenate([autocorr[half:0:-1], autocorr[:self.N-half]])
 		return autocorr
+	
+	def _periodic_autocovariance(self, L):
+		"""
+		First N lags of the inverse Fourier transform of the PSD, sampled at L >= N frequencies (L even).
+		"""
+		return np.fft.irfft(self.P / np.abs(np.fft.rfft(self.a_k, n = L))**2, n = L)[:self.N]
 	 
 	def solve(self,
 			  data,
